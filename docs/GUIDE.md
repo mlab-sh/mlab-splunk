@@ -113,6 +113,7 @@ Rules of thumb:
 - **24h cache** on the search head (`$SPLUNK_HOME/var/run/splunk/mlab-cache.db`), shared by all searches.
 - **Quota reached**: that type is paused for an hour, the search shows a warning and the fields stay empty. Other types keep working. With an API key the command reads `X-RateLimit-Remaining` and parks the type as soon as it reaches 0, instead of waiting for the 429; it also warns once when less than 10% is left.
 - **Refused key** (401): the key is unknown, revoked or expired (keys expire after 90 days by default). One warning, then no mlab.sh lookup for the rest of the search; store a new key and the next search works.
+- **Missing permission** (403): the key lacks `scan.domain` (`type=domain`) or `scan.lookup` (the other types). Same behaviour, the warning names the permission; an owner or admin adds it in mlab.sh (Organization settings → API keys).
 - **`type=domain` reads, it never scans**: it returns the last mlab.sh scan report (v2) of the domain. Schedule the domains you care about on mlab.sh (Watchdog, daily for lookalikes) and let Splunk read what they found. Not-scanned and still-scanning domains are asked again after an hour.
 - **API key**: read from `storage/passwords` with the rights of the user running the search. Without the `list_storage_passwords` capability the search still works, anonymously (with a warning).
 
@@ -320,7 +321,8 @@ What each result becomes:
 |---|---|
 | title | the result's `title` or `rule_name` field, else the search name |
 | severity | the result's `severity` or `urgency` field if it is info…critical, else the action's |
-| dedup | `splunk:<search>:<dest or host>:<mlab_value>`: same search + same host + same indicator = one ir alert, `ingest_count` goes up |
+| detection rule | the result's `rule_name`, else the search name |
+| dedup | `splunk:<search>:<dest or host>:<mlab_value>` (`mlab_iocs` for `type=ioc`): same search + same host + same indicator = one ir alert, `ingest_count` goes up |
 | description | search name, every result field, then `_raw` |
 | tags | search name + `mitre_technique_id` |
 | observables | `src`/`dest`/`dvc` (IP or hostname), `file_hash`, `mlab_value`, `url`, `cve`, `file_path`/`file_name`, `host` |
@@ -369,6 +371,13 @@ curl -k -u admin https://SH:8089/servicesNS/nobody/mlab/storage/passwords -d rea
    To change a secret: `curl -k -u admin -X DELETE https://SH:8089/servicesNS/nobody/mlab/storage/passwords/mlab:ir_token:`, then create it again.
 4. Set the ir.mlab.sh URL (section 6), point the macros at your data, enable the searches you want (section 5).
 5. The search head must reach `mlab.sh`, `vuln.mlab.sh` and your ir.mlab.sh over HTTPS.
+6. Usage stats: `| mlab type=cve` sends vuln.mlab.sh an `X-Mlab-Client` header with a random installation id, the Splunk version, the OS and whether the search was scheduled or ad hoc. It is **on by default**; no server name, Splunk user, search name or event is in it. To turn it off, before or after the first search:
+
+```sh
+curl -k -u admin https://SH:8089/servicesNS/nobody/mlab/configs/conf-mlab/telemetry -d enabled=0
+```
+
+   or set `MLAB_TELEMETRY=0`, on a line of its own, in `$SPLUNK_HOME/etc/splunk-launch.conf` on each search head and restart Splunk. The `User-Agent` (`mlab-splunk/<version>`) is always sent. On a search head cluster the setting and the id are replicated between members. Field by field: [README, Usage stats](../README.md#usage-stats).
 
 ## 9. Troubleshooting
 
@@ -378,6 +387,7 @@ curl -k -u admin https://SH:8089/servicesNS/nobody/mlab/storage/passwords -d rea
 | Empty `mlab_*` fields | The search messages (yellow banner): quota, network error, unreadable key. Private IP or multivalue field → expected. Is the right field read (`field=`)? |
 | "quota reached" | Wait (one-hour pause) or set an API key. Check: `curl -H "Authorization: token $KEY" https://mlab.sh/api/v1/limit/ip`. |
 | "mlab.sh refused the API key (401)" | The key is unknown, revoked or expired (90 days by default). Create a new one in mlab.sh (Organization settings → API keys) and store it again (`storage/passwords`, `name=api_key`). |
+| "mlab.sh refused the API key (403)" | The key lacks the permission named in the warning, or the organization is locked. |
 | "quota low: N of M left" | Informational: the type will be parked when it reaches 0. Narrow the search or raise the plan. |
 | "API key not readable" | The user lacks `list_storage_passwords`: anonymous lookups. Grant the capability, or run as the scheduled search's owner. |
 | Silent scheduled alert | `index=_internal sourcetype=scheduler savedsearch_name="mlab - *"`: `result_count=0` → the macro finds nothing; `alert_actions=""` → action not enabled. |
@@ -400,16 +410,16 @@ mlab/                        the Splunk app (this is the folder you install)
   bin/mlabsh.py              mlab.sh calls, cache, quotas, secret lookup
   bin/mlab_command.py        the | mlab command
   bin/mlab_ir.py             the Send to ir.mlab.sh alert action
-  default/*.conf             command, alert action, macros, scheduled searches
+  default/*.conf             command, alert action, macros, scheduled searches, usage stats switch (mlab.conf)
   default/data/ui/alerts/    the action's form in the UI
-  README/*.spec              declares the action's settings
+  README/*.spec              declares the settings of the action and of mlab.conf
   lib/splunklib/             Splunk SDK for Python 2.1.1 (Apache 2.0), vendored
 tests/                       unit tests (local fake HTTP server, no network)
 tests/splunk.sh              the app inside a running Splunk container (used by CI)
 tests/appinspect.sh          Splunkbase AppInspect gate (used by CI)
 dev/setup.sh, dev/e2e.sh     dev stack and end-to-end checks
 dev/package.sh               builds dist/mlab-<version>.tgz for Splunkbase
-.github/workflows/ci.yml     unit, appinspect, splunk 9.4.4 + 10.4.3
+.github/workflows/ci.yml     unit, appinspect, splunk 9.4.18 + 10.4.6
 docker-compose.yml           Splunk + ir.mlab.sh
 ```
 

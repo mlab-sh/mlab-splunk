@@ -19,6 +19,10 @@ class MlabCommand(StreamingCommand):
         except Exception as e:  # e.g. user without list_storage_passwords: anonymous quotas
             self.write_warning(f'mlab: API key not readable ({e}), using anonymous lookups')
             key = None
+        if self.type == 'cve':  # the only kind that calls vuln.mlab.sh
+            mlabsh.CLIENT = mlabsh.usage_stats(
+                lambda: mlabsh.service(info.splunkd_uri, info.session_key).confs['mlab']['telemetry'],
+                info.splunk_version, info.sid)
         cache = mlabsh.Cache(mlabsh.cache_path())
         try:
             yield from mlabsh.enrich(records, self.type, self.field or mlabsh.FIELDS[self.type], key, cache,

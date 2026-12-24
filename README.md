@@ -27,6 +27,7 @@ The command runs on the search head only, caches results 24h in `$SPLUNK_HOME/va
 With an API key, mlab.sh sends `X-RateLimit-Limit` / `X-RateLimit-Remaining` on the calls that spend quota: the command warns once when less than 10% is left, and parks the kind as soon as `Remaining` reaches 0, before the next call would get a 429. A spent quota answered with a 429 (or the 400 "limit reached" of older instances) parks it the same way.
 
 A key mlab.sh refuses (401: unknown, revoked or **expired**, keys expire after 90 days by default) shows one warning and stops the mlab.sh lookups for the rest of that search. Nothing is cached, so the next search works as soon as a new key is stored.
+The same goes for a key without the permission a lookup needs (403, the warning names it): `scan.domain` for `type=domain`, `scan.lookup` for the others; `type=cve` needs no key.
 
 ## Alerts
 
@@ -50,10 +51,11 @@ The **Send to ir.mlab.sh** alert action (`mlab_ir`) creates one ir.mlab.sh alert
 | `title` | result `title` / `rule_name` (ES), else the search name |
 | `severity` | result `severity` / `urgency` (ES) if it is info…critical, else the action's severity |
 | `external_id` | `event_id` (ES notables) |
-| `dedup_key` | `splunk:<search>:<dest or host>[:<mlab_value>]` (repeats collapse into one ir alert) |
+| `rule_name` | result `rule_name` (ES), else the search name: links the alert to its detection rule |
+| `dedup_key` | `splunk:<search>:<dest or host>[:<mlab_value>]` (repeats collapse into one ir alert; `mlab_iocs` for `type=ioc`; hashed past 255 characters) |
 | `description` | search name, every result field, `_raw` |
 | `tags` | search name + `mitre_technique_id` |
-| `observables` | `src`/`dest`/`dvc` (IP or hostname), `file_hash`, `mlab_value`, `url`, `cve`, `file_path`/`file_name`, `host` |
+| `observables` | `src`/`dest`/`dvc` (IP or hostname), `file_hash`, `mlab_value` (`mlab_iocs` for `type=ioc`), `url`, `cve`, `file_path`/`file_name`, `host` |
 
 ## Install
 
@@ -69,6 +71,35 @@ curl -k -u admin https://localhost:8089/servicesNS/nobody/mlab/storage/passwords
 Set the ir.mlab.sh URL in the alert action of each search (or once in `mlab/local/alert_actions.conf`: `[mlab_ir]` `param.base_url = https://ir.example.com`).
 Users running `| mlab` without the `list_storage_passwords` capability get anonymous lookups.
 
+## Usage stats
+
+Every request the app makes names it in `User-Agent`: `mlab-splunk/<version>`.
+
+`| mlab type=cve` requests to vuln.mlab.sh also carry basic usage stats in one header, **on by default**. No extra request is made, and the header goes to no other host (not mlab.sh, not ir.mlab.sh):
+
+```
+X-Mlab-Client: v=1; iid=5b0c0f0e-6a0e-4c55-9a53-0f3f0c1d2e3f; host=splunk/10.4.6; os=linux; trigger=auto
+```
+
+| Field | Value |
+|---|---|
+| `v` | version of this format |
+| `iid` | random id of this installation, made on first use and kept in `mlab/local/mlab.conf` (shared by a search head cluster). Not derived from the machine, a user or an account. Only a user who may write the app's configuration creates it; until then it is left out. |
+| `host` | Splunk version |
+| `os` | `linux`, `windows` or `darwin` |
+| `trigger` | `auto` (scheduled search or alert), `manual` (ad hoc search), left out when unknown |
+
+Never sent in it: server names, Splunk users, search names, events. vuln.mlab.sh also logs the caller's IP address, as for any request.
+
+To turn the stats off, either is enough (no header, no id created; the `User-Agent` stays):
+
+```sh
+curl -k -u admin https://localhost:8089/servicesNS/nobody/mlab/configs/conf-mlab/telemetry -d enabled=0
+```
+
+or `MLAB_TELEMETRY=0`, on a line of its own, in `$SPLUNK_HOME/etc/splunk-launch.conf` on each search head, then restart Splunk.
+To turn them off before the first search, ship `mlab/local/mlab.conf` with `[telemetry]` `enabled = 0`.
+
 ## Test
 
 ```sh
@@ -78,11 +109,11 @@ tests/appinspect.sh                      # Splunkbase AppInspect (pip install sp
 dev/package.sh                           # builds dist/mlab-<version>.tgz
 ```
 
-CI runs all three: unit tests, AppInspect, and `tests/splunk.sh` against Splunk 9.4.4 and 10.4.3.
+CI runs all three: unit tests, AppInspect, and `tests/splunk.sh` against Splunk 9.4.18 and 10.4.6.
 
 ## Dev stack
 
-Splunk 10.4.3 (app mounted live) + ir.mlab.sh. Needs Docker with ~6 GB RAM and `MLAB_IR_LI=<ir.mlab.sh licence>` in `.env` (optionally `MLAB_API_KEY=mlab_...`).
+Splunk 10.4.6 (app mounted live) + ir.mlab.sh. Needs Docker with ~6 GB RAM and `MLAB_IR_LI=<ir.mlab.sh licence>` in `.env` (optionally `MLAB_API_KEY=mlab_...`).
 
 ```sh
 dev/setup.sh   # everything up, ir.mlab.sh app token and mlab.sh key stored in Splunk

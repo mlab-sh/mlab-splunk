@@ -4,6 +4,7 @@
 
 import csv
 import gzip
+import hashlib
 import ipaddress
 import itertools
 import json
@@ -15,6 +16,7 @@ import mlabsh
 
 SEVERITIES = ('info', 'low', 'medium', 'high', 'critical')
 MAX_RESULTS = 100  # ponytail: first 100 results per trigger; raise it or batch if searches return more
+MAX_KEY = 255  # ir.mlab.sh cuts longer dedup keys, which would merge distinct alerts
 MLAB_TYPES = {'hash': 'hash', 'url': 'url', 'cve': 'cve'}  # ip: type auto-detected by ir
 
 
@@ -53,7 +55,9 @@ def observables(row):
             out.append({'value': v, 'type': 'hostname'})
     out += [{'value': v.lower(), 'type': 'hash'} for v in values(row, 'file_hash', 'sha256', 'md5')]
     mlab_type, mlab_value = first(row, 'mlab_type'), first(row, 'mlab_value')
-    if mlab_type and mlab_value:
+    if mlab_type == 'ioc':  # mlab_value is the whole text: send the indicators found in it ("type:value")
+        out += [{'value': v, 'type': t} for t, _, v in (i.partition(':') for i in values(row, 'mlab_iocs')) if v]
+    elif mlab_type and mlab_value:
         out.append({'value': mlab_value, 'type': MLAB_TYPES[mlab_type]} if mlab_type in MLAB_TYPES
                    else {'value': mlab_value})
     for names, t in ((('url',), 'url'), (('cve',), 'cve'), (('file_path', 'file_name'), 'filename'),
@@ -67,6 +71,15 @@ def observables(row):
     return uniq[:100]  # ir.mlab.sh caps observables per alert at 100
 
 
+def dedup_key(row, search_name):
+    # same search + host (+ same mlab indicator) collapses into one ir alert
+    indicator = ','.join(values(row, 'mlab_iocs')) or first(row, 'mlab_value')
+    key = ':'.join(x for x in ('splunk', search_name, first(row, 'dest', 'host'), indicator) if x)
+    if len(key) > MAX_KEY:
+        key = f'{key[:MAX_KEY - 65]}:{hashlib.sha256(key.encode()).hexdigest()}'
+    return key
+
+
 def payload(row, search_name, severity='medium'):
     # ES notables carry severity/urgency, rule_name and event_id; plain searches may set severity/title
     sev = next((s for s in (first(row, 'severity'), first(row, 'urgency')) if s in SEVERITIES), severity)
@@ -76,12 +89,12 @@ def payload(row, search_name, severity='medium'):
         context += ['', row['_raw']]
     p = {
         'title': first(row, 'title', 'rule_name') or search_name,
+        # links the alert to its detection rule in ir.mlab.sh (a title alone does not)
+        'rule_name': first(row, 'rule_name') or search_name,
         'severity': sev,
         'source': 'splunk',
         'external_id': first(row, 'event_id'),
-        # same search + host (+ same mlab indicator) collapses into one ir alert
-        'dedup_key': ':'.join(x for x in ('splunk', search_name, first(row, 'dest', 'host'),
-                                          first(row, 'mlab_value')) if x),
+        'dedup_key': dedup_key(row, search_name),
         'description': '\n'.join(context),
         'tags': [search_name] + values(row, 'mitre_technique_id'),
         'observables': observables(row),

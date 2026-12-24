@@ -16,7 +16,7 @@ say "Disk"
 # Keep 5 GB free on the host no matter what; the images take ~9 GB the first time.
 free_gb=$(df -g . | awk 'NR==2 {print $4}')
 need=6
-docker image inspect "splunk/splunk:${SPLUNK_VERSION:-10.4.3}" >/dev/null 2>&1 || need=12
+docker image inspect "splunk/splunk:${SPLUNK_VERSION:-10.4.6}" >/dev/null 2>&1 || need=12
 docker image inspect ghcr.io/mlab-sh/ir.mlab.sh:latest >/dev/null 2>&1 || need=$((need+4))
 echo "${free_gb} GB free, ${need} GB needed (5 GB kept as margin)"
 [ "$free_gb" -ge "$need" ] || { echo "not enough disk, aborting"; exit 1; }
@@ -53,7 +53,7 @@ if [ -n "$(envval MLAB_API_KEY)" ]; then
   curl -s -H "Authorization: token $(envval MLAB_API_KEY)" https://mlab.sh/api/v1/ | grep -q '"auth": *"api_key"' \
     && echo "valid" || { echo "MLAB_API_KEY in .env is not accepted by mlab.sh"; exit 1; }
 else
-  echo "none in .env: anonymous lookups (IP quota 5/day)"
+  echo "none in .env: anonymous lookups (IP quota 10/day)"
 fi
 
 say "Splunk"

@@ -1,10 +1,13 @@
 # mlab.sh lookups shared by the `mlab` search command and the `mlab_ir` alert action.
-# Stdlib only, except secret() which uses the vendored splunklib.
+# Stdlib only, except service() which uses the vendored splunklib.
 
+import configparser
 import hashlib
 import ipaddress
 import json
 import os
+import platform
+import re
 import sqlite3
 import ssl
 import sys
@@ -12,8 +15,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
+APP = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+sys.path.insert(0, os.path.join(APP, 'lib'))
 
 BASE = 'https://mlab.sh/api/v1'
 VULN = 'https://vuln.mlab.sh/api/v1'
@@ -22,7 +27,16 @@ QUOTA_BACKOFF = 3600     # after "limit reached", stop asking that kind for an h
 PENDING_TTL = 3600       # a domain not scanned yet, or still scanning, is asked again after an hour
 LOW_QUOTA = 0.1          # warn once when less than 10% of a kind's quota is left
 REALM = 'mlab'           # storage/passwords realm: api_key (mlab.sh), ir_token (ir.mlab.sh)
-USER_AGENT = 'mlab-splunk'
+
+
+def app_version():
+    conf = configparser.ConfigParser(interpolation=None, strict=False)
+    conf.read(os.path.join(APP, 'default', 'app.conf'), encoding='utf-8')
+    return conf['id']['version']
+
+
+USER_AGENT = f'mlab-splunk/{app_version()}'
+CLIENT = None            # X-Mlab-Client value, set by the search command; None: header not sent
 
 # Field looked up by default, and the response keys kept (as mlab_<key>) for each kind.
 FIELDS = {'hash': 'file_hash', 'url': 'url', 'ip': 'src', 'cve': 'cve',
@@ -82,7 +96,7 @@ class KeyRefused(Exception):
 
 
 KEY_REFUSED = ('mlab.sh refused the API key (401): unknown, revoked or expired. Keys expire after 90 days '
-               'by default: create a new one (Organization settings > API keys) and save it in the app setup. '
+               'by default: create a new one (Organization settings > API keys) and store it as api_key. '
                'mlab.sh lookups are skipped for the rest of this search')
 
 
@@ -107,6 +121,8 @@ def call(url, key=None, data=None, meta=None):
         req.add_header('Content-Type', 'application/json')
     if key:
         req.add_header('Authorization', f'token {key}')
+    if CLIENT and url.startswith(VULN + '/'):
+        req.add_unredirected_header('X-Mlab-Client', CLIENT)  # a redirect must not carry it to another host
     try:
         with urllib.request.urlopen(req, timeout=20, context=TLS) as r:
             if meta is not None:
@@ -116,9 +132,16 @@ def call(url, key=None, data=None, meta=None):
         with e:
             body = e.read().decode(errors='replace')
         if e.code == 401 and key:
-            raise KeyRefused(body)
+            raise KeyRefused(KEY_REFUSED)
+        if e.code == 403 and key:  # key without the permission this route needs, or locked organization
+            try:
+                why = json.loads(body)['error']
+            except (ValueError, KeyError, TypeError):
+                why = 'forbidden'
+            raise KeyRefused(f'mlab.sh refused the API key (403): {why} '
+                             'mlab.sh lookups are skipped for the rest of this search')
         # spent quota: a 429 since 2026-10; older instances answer a 400 "... limit reached"
-        if e.code == 429 or (e.code == 400 and 'limit' in body.lower()):
+        if e.code == 429 or (e.code == 400 and 'limit reached' in body.lower()):
             raise QuotaReached(body)
         if e.code == 400 and 'no scan found' in body.lower():
             raise NotScanned(body)
@@ -215,6 +238,7 @@ def enrich(records, kind, field, key, cache, base=BASE, warn=print):
         if isinstance(v, str) and v and wanted(kind, v):  # multivalue fields: mvexpand first
             v = v.lower() if kind in ('hash', 'domain', 'email') else v  # Sysmon writes hashes upper case
             v = v.rstrip('.') if kind == 'domain' else v  # DNS logs keep the root dot
+            v = v.strip().upper() if kind == 'cve' else v  # vuln.mlab.sh answers 404 to a lower case id
             res = cached_lookup(kind, v, key, cache, base, once)
             if res is not None:
                 r['mlab_type'], r['mlab_value'] = kind, v
@@ -237,9 +261,9 @@ def cached_lookup(kind, value, key, cache, base, warn):
     meta = {}
     try:
         res = lookup(kind, value, key, base, meta)
-    except KeyRefused:
+    except KeyRefused as e:
         cache.key_refused = True  # this run only: a fixed key works on the next search
-        warn(KEY_REFUSED)
+        warn(str(e))
         return None
     except QuotaReached:
         cache.put(f'quota:{kind}', True, QUOTA_BACKOFF)
@@ -261,13 +285,52 @@ def cached_lookup(kind, value, key, cache, base, warn):
     return res
 
 
-def secret(splunkd_uri, session_key, name):
-    """storage/passwords entry realm=mlab, username=name, as seen by the calling user (None if absent)."""
+def service(splunkd_uri, session_key):
     from splunklib import client
     u = urllib.parse.urlsplit(splunkd_uri)
-    service = client.Service(scheme=u.scheme, host=u.hostname, port=u.port, token=session_key,
-                             app='mlab', owner='nobody')
-    for p in service.storage_passwords.list(count=-1):
+    return client.Service(scheme=u.scheme, host=u.hostname, port=u.port, token=session_key,
+                          app='mlab', owner='nobody')
+
+
+def secret(splunkd_uri, session_key, name):
+    """storage/passwords entry realm=mlab, username=name, as seen by the calling user (None if absent)."""
+    for p in service(splunkd_uri, session_key).storage_passwords.list(count=-1):
         if p.content.get('realm') == REALM and p.content.get('username') == name:
             return p.content.get('clear_password')
     return None
+
+
+def trigger(sid):
+    """auto (scheduled search or alert), manual (ad hoc search), None when the search id does not tell."""
+    sid = re.sub(r'^(subsearch_|rt_)+', '', sid or '')
+    return 'auto' if sid.startswith('scheduler_') else 'manual' if re.match(r'\d+\.\d+', sid) else None
+
+
+def client_header(fields):
+    """X-Mlab-Client value: unknown fields left out, characters the server refuses replaced with '-'."""
+    return '; '.join(f'{k}={re.sub("[^A-Za-z0-9._/+,-]", "-", str(v))[:64]}' for k, v in fields.items() if v)
+
+
+def usage_stats(get_stanza, splunk_version, sid):
+    """X-Mlab-Client value, or None when turned off (MLAB_TELEMETRY or mlab.conf) or when that cannot be read.
+    get_stanza() returns the [telemetry] stanza of mlab.conf."""
+    if os.environ.get('MLAB_TELEMETRY', '').strip().lower() in ('0', 'false', 'off', 'no'):
+        return None
+    try:
+        stanza = get_stanza()
+        if str(stanza.content.get('enabled')).strip().lower() not in ('1', 'true', 'on', 'yes'):
+            return None
+    except Exception:
+        return None
+    iid = stanza.content.get('iid')
+    if not iid:
+        # ponytail: two first searches at the same time may each send their own id once, the last one written stays
+        iid = str(uuid.uuid4())
+        try:
+            stanza.submit({'iid': iid})
+        except Exception:  # only an admin may write the app's config: no id until one runs a search
+            iid = None
+    system = platform.system().lower()
+    return client_header({'v': 1, 'iid': iid, 'host': splunk_version and f'splunk/{splunk_version}',
+                          'os': system if system in ('darwin', 'linux', 'windows') else None,
+                          'trigger': trigger(sid)})

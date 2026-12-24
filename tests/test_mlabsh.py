@@ -1,6 +1,9 @@
 import os
+import re
 import tempfile
 import unittest
+import uuid
+from unittest import mock
 
 from helpers import FakeAPI
 import mlabsh as m
@@ -80,6 +83,12 @@ class Enrich(unittest.TestCase):
         self.go([{'file_hash': SHA}])
         self.assertEqual(len(self.api.requests), 2)
 
+    def test_400_about_a_size_limit_does_not_park_the_kind(self):
+        self.api.routes['/scan/url'] = (400, {'error': 'URL is too long (9000 chars). The limit is 8192.'})
+        self.go([{'url': 'http://a/long'}, {'url': 'http://b/'}], 'url')
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertIn('lookup failed', self.warnings[0])
+
     def test_url_and_ip_responses_trimmed(self):
         self.api.routes['/scan/url'] = (200, {'host': 'bit.ly', 'findings': [
             {'severity': 'high', 'title': 'Executable payload'}, {'severity': 'medium', 'title': 'Shortener'},
@@ -102,7 +111,7 @@ class Enrich(unittest.TestCase):
             'kev_due_date': None, 'references': [{'url': 'x'}], 'risk_score': 99.9})
         m.VULN, saved = self.api.url, m.VULN
         try:
-            r, = self.go([{'cve': 'CVE-2021-44228'}], 'cve')
+            r, = self.go([{'cve': 'cve-2021-44228'}], 'cve')  # lower case ids are a 404 there
         finally:
             m.VULN = saved
         self.assertEqual({k: v for k, v in r.items() if k.startswith('mlab_') and v is not None}, {
@@ -147,6 +156,13 @@ class Enrich(unittest.TestCase):
         self.cache.key_refused = False
         r, = self.go([{'file_hash': SHA}])
         self.assertEqual(r['mlab_verdict'], 'known_malicious')
+
+    def test_key_without_the_permission_says_which_and_stops_the_run(self):
+        self.api.routes['/scan/hash'] = (403, {'error': "This API key does not have the 'scan.lookup' permission."})
+        self.go([{'file_hash': SHA}, {'file_hash': 'b' * 64}])
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("(403): This API key does not have the 'scan.lookup' permission.", self.warnings[0])
 
     def test_domain_reads_the_v2_report(self):
         self.api.routes['/scan/domain/report'] = (200, {
@@ -225,6 +241,88 @@ class Cache(unittest.TestCase):
         c.put('k', 1)
         self.assertEqual(c.get('k'), 1)
         c.close()
+
+
+class Stanza:
+    """mlab.conf [telemetry] as splunklib gives it."""
+
+    def __init__(self, writable=True, **content):
+        self.content, self.writable = content, writable
+
+    def submit(self, fields):
+        if not self.writable:
+            raise PermissionError('403')
+        self.content.update(fields)
+
+
+class UsageStats(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('MLAB_TELEMETRY', None)
+
+    def stats(self, stanza, version='10.4.6', sid='1766500000.12'):
+        return m.usage_stats(lambda: stanza, version, sid)
+
+    def test_user_agent_has_the_version_of_app_conf(self):
+        with open(os.path.join(m.APP, 'default', 'app.conf')) as f:
+            version = re.search(r'^version = (.+)$', f.read(), re.M)[1]
+        self.assertEqual(m.USER_AGENT, f'mlab-splunk/{version}')
+
+    def test_header_and_id_created_once(self):
+        s = Stanza(enabled='1', iid=None)
+        with mock.patch('platform.system', return_value='Linux'):
+            h = self.stats(s)
+            self.assertEqual(self.stats(s), h)
+        self.assertEqual(uuid.UUID(s.content['iid']).version, 4)
+        self.assertEqual(h, f"v=1; iid={s.content['iid']}; host=splunk/10.4.6; os=linux; trigger=manual")
+
+    def test_unknown_fields_are_left_out(self):
+        with mock.patch('platform.system', return_value='SunOS'):
+            self.assertEqual(self.stats(Stanza(writable=False, enabled='1'), None, None), 'v=1')
+
+    def test_trigger(self):
+        for sid, want in (('scheduler__nobody__mlab__RMD5abc_at_1766500000_1', 'auto'),
+                          ('rt_scheduler__admin__mlab__RMD5abc_at_1_2.3', 'auto'),
+                          ('subsearch_scheduler__nobody__mlab__RMD5abc_at_1_2_1766500000.1', 'auto'),
+                          ('1766500000.12', 'manual'), ('rt_1766500000.12', 'manual'),
+                          ('1766500000.12_5B0C0F0E-6A0E-4C55-9A53-0F3F0C1D2E3F', 'manual'),
+                          ('admin__admin__mlab__search1_1766500000.12', None), ('', None), (None, None)):
+            self.assertEqual(m.trigger(sid), want, sid)
+
+    def test_values_are_sanitised(self):
+        self.assertEqual(m.client_header({'v': 1, 'host': 'splunk/10; x=\r\né', 'os': None, 'iid': 'a' * 99}),
+                         'v=1; host=splunk/10--x----; iid=' + 'a' * 64)
+
+    def test_env_opt_out_never_touches_the_config(self):
+        for v in ('0', 'false', 'OFF', 'No'):
+            os.environ['MLAB_TELEMETRY'] = v
+            self.assertIsNone(m.usage_stats(lambda: self.fail('config read'), '10.4.6', None))
+
+    def test_config_opt_out_creates_no_id(self):
+        for v in ('0', 'false', '', None):
+            s = Stanza(enabled=v, iid=None)
+            self.assertIsNone(self.stats(s))
+            self.assertIsNone(s.content['iid'])
+
+    def test_unreadable_config_sends_nothing(self):
+        self.assertIsNone(m.usage_stats(lambda: {}['telemetry'], '10.4.6', None))
+
+    def test_header_only_to_vuln_and_not_after_a_redirect(self):
+        api = FakeAPI({'/vuln/cve/CVE-1': (302, {}, {'Location': '/other'}), '/other': (200, {}),
+                       '/scan/hash': (200, {})})
+        self.addCleanup(api.close)
+        with mock.patch.multiple(m, VULN=api.url + '/vuln', CLIENT='v=1'):
+            m.lookup('cve', 'CVE-1', None)
+            m.lookup('hash', SHA, None, api.url)
+        with mock.patch.multiple(m, VULN=api.url + '/vuln', CLIENT=None):
+            m.lookup('cve', 'CVE-1', None)
+        sent = [(r['path'].split('?')[0], {k.lower(): v for k, v in r['headers'].items()}) for r in api.requests]
+        self.assertEqual([(p, h.get('x-mlab-client')) for p, h in sent], [
+            ('/vuln/cve/CVE-1', 'v=1'), ('/other', None), ('/scan/hash', None),
+            ('/vuln/cve/CVE-1', None), ('/other', None)])
+        self.assertEqual({h['user-agent'] for _, h in sent}, {m.USER_AGENT})
 
 
 if __name__ == '__main__':

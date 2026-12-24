@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        splunk: ["9.4.4", "10.4.3"]
+        splunk: ["9.4.18", "10.4.6"]
     steps:
       - uses: actions/checkout@v7
 

@@ -38,6 +38,20 @@ grep -q '"ran":"yes"' <<<"$r" && ! grep -q '"mlab_type":"' <<<"$r" && ok "| mlab
 py=$(sx grep -ohE 'python3\.[0-9]+' "/opt/splunk/var/run/splunk/dispatch/$sid/search.log" | sort -u | tr '\n' ' ')
 echo "    (search.log mentions: ${py:-no python version})"
 
+# usage stats against the real mlab.conf: id created and kept, enabled=0 honoured (no request is sent)
+conf="$URL/servicesNS/nobody/mlab/configs/conf-mlab/telemetry"
+was=$(curl -sk -u "$AUTH" "$conf?output_mode=json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["entry"][0]["content"]["enabled"])')
+key=$(curl -sk "$URL/services/auth/login" -d username=admin -d password="${AUTH#*:}" -d output_mode=json | python3 -c 'import json,sys; print(json.load(sys.stdin)["sessionKey"])')
+stats() { curl -sk -u "$AUTH" -o /dev/null "$conf" -d "enabled=$1"
+  docker exec -i -u splunk -e PYTHONDONTWRITEBYTECODE=1 "$C" /opt/splunk/bin/splunk cmd python3 -c '
+import sys; sys.path.insert(0, "/opt/splunk/etc/apps/mlab/bin"); import mlabsh
+key = sys.stdin.read().strip()
+print(mlabsh.usage_stats(lambda: mlabsh.service("https://127.0.0.1:8089", key).confs["mlab"]["telemetry"], "1", "1.1"))' <<<"$key"; }
+on=$(stats 1); again=$(stats 1); off=$(stats 0)
+curl -sk -u "$AUTH" -o /dev/null "$conf" -d "enabled=$was"
+[[ "$on" == "v=1; iid="*"; host=splunk/1; os=linux; trigger=manual" && "$again" == "$on" && "$off" == None ]] \
+  && ok "usage stats: id kept in mlab.conf, enabled=0 sends nothing" || ko "usage stats: on='$on' again='$again' off='$off'"
+
 # mlab_ir -> fake ir.mlab.sh on 127.0.0.1:18080 inside the container, recording each POST
 docker exec -u root "$C" pkill -f 18080  # a leftover from an interrupted run would hold the port
 docker exec -d -u splunk "$C" /opt/splunk/bin/splunk cmd python3 -c '

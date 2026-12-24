@@ -68,7 +68,7 @@ r=$(search '| makeresults | eval src="10.0.0.5" | mlab type=ip')
 [ -z "$(jf mlab_type <<<"$r")" ] && ok "ip: private 10.0.0.5 not sent" || ko "ip: private IP was looked up"
 r=$(search '| makeresults | eval src="185.220.101.1" | mlab type=ip')
 if [ "$(jf mlab_tor <<<"$r")" = true ]; then ok "ip: 185.220.101.1 tor=true country=$(jf mlab_country_code <<<"$r")"
-elif grep -q 'quota' <<<"$r"; then skip "ip: mlab.sh IP quota reached (anonymous: 5/day)"
+elif grep -q 'quota' <<<"$r"; then skip "ip: mlab.sh IP quota reached (anonymous: 10/day)"
 else ko "ip: ${r:0:300}"; fi
 r=$(search '| makeresults | eval query="example.com" | mlab type=domain')
 st=$(jf mlab_status <<<"$r")

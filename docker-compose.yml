@@ -9,7 +9,7 @@ x-ir-env: &ir-env
 
 services:
   splunk:
-    image: splunk/splunk:${SPLUNK_VERSION:-10.4.3}
+    image: splunk/splunk:${SPLUNK_VERSION:-10.4.6}
     platform: linux/amd64   # only amd64 is published; runs under emulation on Apple silicon
     hostname: splunk
     restart: unless-stopped

@@ -43,6 +43,7 @@ class Payload(unittest.TestCase):
         self.assertEqual(p['source'], 'splunk')
         self.assertNotIn('external_id', p)
         self.assertEqual(p['dedup_key'], f'splunk:mlab - Known malicious file:web01:{SHA}')
+        self.assertEqual(p['rule_name'], 'mlab - Known malicious file')  # ir detection rule
         self.assertEqual(p['tags'], ['mlab - Known malicious file'])
         self.assertEqual(p['description'].splitlines()[:3], [
             'Search: mlab - Known malicious file', f'file_hash: {SHA}', 'dest: web01, 10.0.0.5'])
@@ -55,6 +56,7 @@ class Payload(unittest.TestCase):
         p = m.payload({'rule_name': 'Brute force', 'urgency': 'critical', 'event_id': 'E1', 'severity': 'bogus',
                        'src': '8.8.8.8', 'mitre_technique_id': ['T1110', 'T1078']}, 'ES search', 'low')
         self.assertEqual((p['title'], p['severity'], p['external_id']), ('Brute force', 'critical', 'E1'))
+        self.assertEqual(p['rule_name'], 'Brute force')
         self.assertEqual(p['tags'], ['ES search', 'T1110', 'T1078'])
         self.assertEqual(p['dedup_key'], 'splunk:ES search')
 
@@ -68,6 +70,22 @@ class Payload(unittest.TestCase):
     def test_mlab_ip_observable_untyped(self):
         self.assertEqual(m.payload({'mlab_type': 'ip', 'mlab_value': '8.8.8.8'}, 's')['observables'],
                          [{'value': '8.8.8.8'}])
+
+    def test_ioc_sends_the_indicators_not_the_text(self):
+        row = {'mlab_type': 'ioc', 'mlab_value': 'the whole event',
+               'mlab_iocs': ['ipv4:8.8.8.8', 'url:http://x/a:b', 'ipv6:2001:db8::1']}
+        p = m.payload(row, 's')
+        self.assertEqual(p['observables'], [{'value': '8.8.8.8', 'type': 'ipv4'},
+                                            {'value': 'http://x/a:b', 'type': 'url'},
+                                            {'value': '2001:db8::1', 'type': 'ipv6'}])
+        # after mvexpand, each indicator of one event is its own alert
+        self.assertEqual(m.payload({**row, 'mlab_iocs': 'ipv4:8.8.8.8'}, 's')['dedup_key'], 'splunk:s:ipv4:8.8.8.8')
+
+    def test_long_dedup_keys_stay_distinct_in_255_chars(self):
+        a, b = (m.payload({'mlab_type': 'url', 'mlab_value': 'http://x/' + 'a' * 300 + end}, 's')['dedup_key']
+                for end in '12')
+        self.assertEqual((len(a), len(b)), (255, 255))
+        self.assertNotEqual(a, b)
 
     def test_csv_multivalue_but_raw_newlines_kept(self):
         row, = m.rows(results_file([{**ROW, '_raw': 'a\nb'}]))
@@ -99,6 +117,8 @@ class Wire(unittest.TestCase):
         req = self.api.requests[0]
         self.assertEqual((req['method'], req['path']), ('POST', INGEST))
         self.assertEqual(req['headers']['Authorization'], 'token mlab_app_x')
+        self.assertRegex(req['headers']['User-Agent'], r'^mlab-splunk/\d')
+        self.assertNotIn('x-mlab-client', {k.lower() for k in req['headers']})
         self.assertEqual(req['body']['severity'], 'high')
         self.assertIn('INFO mlab_ir: s -> created u1', err)
 
